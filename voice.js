@@ -3,6 +3,9 @@ let speechRec = null;
 let isVoiceEnabled = false;
 let voicesLoaded = false;
 let yesListener = null; // dedicated one-shot recognition for confirmations
+const MURF_API_KEY = localStorage.getItem('MURF_API_KEY') || 'ap2_f00bf45c-835b-4e69-b4a1-9a08d5bc8390'; // Use provided key or fallback to localStorage
+const MURF_VOICE_ID = 'en-US-marcus'; // Default professional voice
+let isDedicatedListening = false; // Flag to prevent main speechRec from stealing focus
 
 // Initialize Speech Synthesis
 const synth = window.speechSynthesis;
@@ -21,7 +24,7 @@ if (speechSynthesis.onvoiceschanged !== undefined) {
     speechSynthesis.onvoiceschanged = loadVoices;
 }
 
-window.speak = function (text, onEndCallback = null) {
+window.speakNative = function (text, onEndCallback = null) {
     if (!isVoiceEnabled) {
         // Even when voice is "disabled" we still fire callbacks so flow works
         if (onEndCallback) setTimeout(onEndCallback, 100);
@@ -31,7 +34,7 @@ window.speak = function (text, onEndCallback = null) {
     console.log("TTS Speaking:", text);
 
     // STOP recognition while TTS plays — avoids mic capturing speaker audio
-    if (speechRec) { try { speechRec.stop(); } catch (e) {} }
+    if (speechRec) { try { speechRec.stop(); } catch (e) { } }
 
     // Cancel any ongoing speech
     synth.cancel();
@@ -52,12 +55,15 @@ window.speak = function (text, onEndCallback = null) {
     utterance.volume = 1.0;
 
     const handleEnd = () => {
-        // Restart the continuous listener 300ms after TTS ends
-        setTimeout(() => {
-            if (isVoiceEnabled && speechRec) {
-                try { speechRec.start(); } catch (e) {}
-            }
-        }, 300);
+        // ONLY restart the master listener if no special callback was provided
+        // This stops the main listener from "stealing" the mic before a dedicated one starts
+        if (!onEndCallback) {
+            setTimeout(() => {
+                if (isVoiceEnabled && speechRec) {
+                    try { speechRec.start(); } catch (e) { }
+                }
+            }, 300);
+        }
         if (onEndCallback) onEndCallback();
     };
 
@@ -83,12 +89,88 @@ window.speak = function (text, onEndCallback = null) {
 };
 
 /**
+ * speakWithMurf - Uses Murf AI API for high-quality TTS
+ */
+async function speakWithMurf(text, onEndCallback = null) {
+    if (!MURF_API_KEY) return false;
+
+    console.log("TTS Speaking (Murf):", text);
+
+    try {
+        const response = await fetch('https://api.murf.ai/v1/speech/generate', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'api-key': MURF_API_KEY
+            },
+            body: JSON.stringify({
+                text: text,
+                voiceId: MURF_VOICE_ID,
+                format: 'MP3',
+                model: 'GEN2'
+            })
+        });
+
+        if (!response.ok) throw new Error(`Murf API error: ${response.statusText}`);
+
+        const data = await response.json();
+        const audioUrl = data.audioUrl;
+
+        if (!audioUrl) throw new Error("No audio URL received from Murf");
+
+        // STOP recognition while TTS plays — avoids mic capturing speaker audio
+        if (speechRec) { try { speechRec.stop(); } catch (e) { } }
+
+        const audio = new Audio(audioUrl);
+
+        audio.onended = () => {
+            // ONLY restart the master listener if no special callback was provided
+            if (!onEndCallback) {
+                setTimeout(() => {
+                    if (isVoiceEnabled && speechRec) {
+                        try { speechRec.start(); } catch (e) { }
+                    }
+                }, 300);
+            }
+            if (onEndCallback) onEndCallback();
+        };
+
+        audio.onerror = (e) => {
+            console.error("Murf Audio Playback Error:", e);
+            window.speakNative(text, onEndCallback); // Final fallback
+        };
+
+        await audio.play();
+        return true;
+    } catch (error) {
+        console.error("Murf TTS Failed:", error);
+        return false;
+    }
+}
+
+window.speak = async function (text, onEndCallback = null) {
+    if (!isVoiceEnabled) {
+        if (onEndCallback) setTimeout(onEndCallback, 100);
+        return;
+    }
+
+    // Try Murf AI first if key exists
+    if (MURF_API_KEY) {
+        const success = await speakWithMurf(text, onEndCallback);
+        if (success) return;
+    }
+
+    // Fallback to native
+    window.speakNative(text, onEndCallback);
+};
+
+/**
  * listenForYes — Dedicated one-shot recognizer for payment confirmation.
  * Creates a FRESH SpeechRecognition instance (bypasses the continuous one)
  * and listens for ~8 seconds. On any yes-like word it calls onConfirm().
  * On timeout or error it calls onTimeout() if provided.
  */
-window.listenForYes = function(onConfirm, onTimeout) {
+window.listenForYes = function (onConfirm, onTimeout) {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
         console.warn('SpeechRecognition not supported');
@@ -96,92 +178,214 @@ window.listenForYes = function(onConfirm, onTimeout) {
     }
 
     // Abort any previous yes-listener
-    if (yesListener) { try { yesListener.abort(); } catch(e) {} yesListener = null; }
+    if (yesListener) { try { yesListener.abort(); } catch (e) { } yesListener = null; }
     // Also pause the main continuous recognizer to avoid conflicts
-    if (speechRec) { try { speechRec.stop(); } catch(e) {} }
+    if (speechRec) { try { speechRec.stop(); } catch (e) { } }
 
     console.log('🎤 listenForYes: starting dedicated listener...');
+    isDedicatedListening = true;
 
     const rec = new SpeechRecognition();
-    rec.continuous = true;       // keep listening until we get a match or timeout
-    rec.interimResults = true;   // catch partial results so fast speakers are caught
+    rec.continuous = true;
+    rec.interimResults = true;
     rec.lang = 'en-US';
     rec.maxAlternatives = 5;
     yesListener = rec;
 
-    const YES_WORDS = ['yes', 'yeah', 'yep', 'yep', 'ok', 'okay', 'sure', 'confirm',
-                       'proceed', 'pay', 'done', 'do it', 'go', 'send', 'approve',
-                       'ha', 'haan', 'han'];
+    const YES_WORDS = ['yes', 'yeah', 'yep', 'ok', 'okay', 'sure', 'confirm',
+        'proceed', 'pay', 'done', 'do it', 'go', 'send', 'approve',
+        'ha', 'haan', 'han'];
 
     let fired = false;
 
     const finish = (confirmed) => {
         if (fired) return;
         fired = true;
+        isDedicatedListening = false;
+        console.log(`🎤 listenForYes finishing. Confirmed: ${confirmed}`);
         clearTimeout(timeoutHandle);
-        try { rec.abort(); } catch(e) {}
+        try { rec.abort(); } catch (e) { }
         yesListener = null;
-        // Restart main recognizer
+        // Restart main recognizer after a delay
         if (isVoiceEnabled && speechRec) {
-            setTimeout(() => { try { speechRec.start(); } catch(e) {} }, 400);
+            setTimeout(() => { if (!isDedicatedListening) { try { speechRec.start(); } catch (e) { } } }, 1000);
         }
-        if (confirmed) {
-            console.log('✅ YES confirmed by voice');
-            onConfirm();
-        } else {
-            console.log('⏰ listenForYes timed out without confirmation');
-            if (onTimeout) onTimeout();
-        }
+        if (confirmed) onConfirm();
+        else if (onTimeout) onTimeout();
     };
 
     rec.onresult = (event) => {
+        if (fired) return;
         for (let i = event.resultIndex; i < event.results.length; i++) {
             const transcript = event.results[i][0].transcript.toLowerCase().trim();
-            console.log('🎤 listenForYes heard:', transcript, '(final:', event.results[i].isFinal, ')');
+            console.log('🎤 listenForYes heard:', transcript);
             if (YES_WORDS.some(w => transcript.includes(w))) {
                 finish(true);
                 return;
             }
         }
-        // Also check all alternatives
+    };
+
+    rec.onerror = (e) => {
+        console.warn('🎤 listenForYes error:', e.error);
+        if (e.error !== 'no-speech') finish(false);
+    };
+
+    rec.onend = () => {
+        if (!fired && isDedicatedListening) {
+            try { rec.start(); } catch (e) { console.error("🎤 listenForYes restart failed:", e); finish(false); }
+        }
+    };
+
+    const timeoutHandle = setTimeout(() => finish(false), 12000);
+
+    // Safety delay: Let the background rec fully stop before starting new one
+    setTimeout(() => {
+        try { rec.start(); } catch (e) { console.error('🎤 listenForYes start error:', e); finish(false); }
+    }, 500);
+};
+
+/**
+ * listenForAmount — Dedicated listener for capturing numeric amounts.
+ * @param {Function} onAmountReceived - Called when a final number is detected.
+ * @param {Function} onTimeout - Called if no number is heard.
+ * @param {Function} onInterim - Optional: Called with the live transcript as the user speaks.
+ */
+window.listenForAmount = function (onAmountReceived, onTimeout, onInterim) {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+
+    if (yesListener) { try { yesListener.stop(); } catch (e) { } yesListener = null; }
+    if (speechRec) { try { speechRec.stop(); } catch (e) { } }
+
+    console.log('🎤 listenForAmount: starting...');
+    isDedicatedListening = true;
+
+    const rec = new SpeechRecognition();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+
+    let fired = false;
+    const timeoutHandle = setTimeout(() => {
+        if (!fired) {
+            fired = true;
+            try { rec.abort(); } catch (e) { }
+            if (onTimeout) onTimeout();
+            // Restart main recognizer
+            if (isVoiceEnabled && speechRec) setTimeout(() => { try { speechRec.start(); } catch (e) { } }, 400);
+        }
+    }, 300000); // 5 minutes window (extreme duration)
+
+    rec.onresult = (event) => {
+        let finalTranscript = '';
+        let interimTranscript = '';
+
         for (let i = event.resultIndex; i < event.results.length; i++) {
-            for (let a = 0; a < event.results[i].length; a++) {
-                const alt = event.results[i][a].transcript.toLowerCase().trim();
-                if (YES_WORDS.some(w => alt.includes(w))) {
-                    console.log('✅ YES found in alternative:', alt);
-                    finish(true);
-                    return;
-                }
+            const transcript = event.results[i][0].transcript.toLowerCase();
+            if (event.results[i].isFinal) {
+                finalTranscript += transcript;
+            } else {
+                interimTranscript += transcript;
+            }
+        }
+
+        const currentText = (finalTranscript + interimTranscript).trim();
+        console.log('🎤 listenForAmount heard:', currentText);
+
+        // Callback for UI feedback
+        if (onInterim) onInterim(currentText);
+
+        const num = parseNumber(currentText);
+        if (num !== null && num > 0) {
+            // Finalize if the browser says it's final OR if we heard enough tokens
+            const isFinalInEvent = event.results[event.results.length - 1].isFinal;
+            
+            if (isFinalInEvent || currentText.split(' ').length >= 1) {
+                fired = true;
+                isDedicatedListening = false;
+                clearTimeout(timeoutHandle);
+                try { rec.abort(); } catch (e) { }
+                console.log('✅ Amount parsed:', num);
+                onAmountReceived(num);
+                // Restart main recognizer after a delay
+                if (isVoiceEnabled && speechRec) setTimeout(() => { try { speechRec.start(); } catch (e) { } }, 500);
             }
         }
     };
 
     rec.onerror = (e) => {
-        console.warn('listenForYes error:', e.error);
-        if (e.error === 'no-speech') {
-            // Keep trying — don't abort on silence
-        } else {
-            finish(false);
+        console.warn('🎤 listenForAmount error:', e.error);
+        if (e.error !== 'no-speech') {
+            fired = true;
+            isDedicatedListening = false;
+            clearTimeout(timeoutHandle);
+            if (onTimeout) onTimeout();
+            // Restart main recognizer late
+            setTimeout(() => { if (isVoiceEnabled && speechRec && !isDedicatedListening) { try { speechRec.start(); } catch (err) { } } }, 1000);
         }
     };
 
     rec.onend = () => {
-        // Restart if not yet fired (browser auto-stops after ~10s)
-        if (!fired) {
-            try { rec.start(); } catch(e) { finish(false); }
+        if (!fired && isDedicatedListening) {
+            try { rec.start(); } catch (e) { 
+                console.error("🎤 listenForAmount restart failed:", e);
+                fired = true;
+                isDedicatedListening = false;
+                if (onTimeout) onTimeout();
+            }
         }
     };
 
-    // Overall 10-second window for confirmation
-    const timeoutHandle = setTimeout(() => finish(false), 10000);
-
-    try {
-        rec.start();
-    } catch(e) {
-        console.error('listenForYes could not start:', e);
-        finish(false);
-    }
+    // Safety delay
+    setTimeout(() => {
+        try { rec.start(); } catch (e) { 
+            console.error('🎤 listenForAmount start error:', e);
+            fired = true;
+            isDedicatedListening = false;
+            if (onTimeout) onTimeout();
+        }
+    }, 500);
 };
+
+function parseNumber(text) {
+    if (!text) return null;
+
+    // 1. Clean text and check for literal digits
+    const cleanText = text.replace(/rupees|rupee|bucks|for|pay|me|is|am|amount|send|to|the/g, ' ').trim();
+    const digitMatch = cleanText.match(/\d+/);
+    if (digitMatch) return parseInt(digitMatch[0]);
+
+    // 2. Word-based parsing logic
+    const words = {
+        'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+        'eleven': 11, 'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15, 'sixteen': 16, 'seventeen': 17, 'eighteen': 18, 'nineteen': 19, 'twenty': 20,
+        'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60, 'seventy': 70, 'eighty': 80, 'ninety': 90, 'hundred': 100, 'thousand': 1000
+    };
+
+    const tokens = cleanText.split(/\s+/);
+    let total = 0;
+    let current = 0;
+    let found = false;
+
+    tokens.forEach(token => {
+        if (words[token] !== undefined) {
+            found = true;
+            let val = words[token];
+            if (val === 100) {
+                current = (current || 1) * 100;
+            } else if (val === 1000) {
+                total += (current || 1) * 1000;
+                current = 0;
+            } else {
+                current += val;
+            }
+        }
+    });
+
+    if (found) return total + current;
+    return null;
+}
 
 // Initialize Speech Recognition
 window.initVoiceAssistant = function () {
@@ -219,7 +423,7 @@ window.initVoiceAssistant = function () {
 
     // Auto-restart if it stops unexpectedly while enabled
     speechRec.onend = () => {
-        if (isVoiceEnabled) {
+        if (isVoiceEnabled && !isDedicatedListening) {
             try { speechRec.start(); } catch (e) { }
         }
     };
@@ -259,8 +463,19 @@ window.handleVoiceCommand = function (command) {
             setTimeout(() => { document.getElementById('btn-simulate-scan').click(); }, 1500);
         }
     }
-    // Note: "yes" after PIN is handled exclusively by listenForYes() in pin.js
-    // The continuous listener here is only for navigation commands
+    // Global support for "pay [amount]"
+    else if (command.includes('pay ')) {
+        const num = parseNumber(command);
+        if (num && activeScreen === 'payment-screen') {
+            const input = document.getElementById('pay-amount');
+            if (input) {
+                input.value = num;
+                // Trigger input event to update button state
+                input.dispatchEvent(new Event('input'));
+                window.speak(`Setting amount to ${num} rupees.`);
+            }
+        }
+    }
 };
 
 // Force Voice Agent on reload for all users

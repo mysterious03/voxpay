@@ -602,6 +602,37 @@ p {
     transform: translateX(3px);
 }
 
+/* Voice listening pulse effect */
+.amount-input-group.voice-listening {
+    border-bottom: 2px solid #b4f056 !important;
+    animation: glow-pulse 1.5s infinite alternate;
+}
+
+#voice-status-label {
+    animation: fadeIn 0.3s ease;
+}
+
+.pulse-mic {
+    display: inline-block;
+    animation: mic-bounce 0.8s infinite alternate;
+    margin-right: 5px;
+}
+
+@keyframes glow-pulse {
+    from { box-shadow: 0 0 5px rgba(180, 240, 86, 0.2); }
+    to { box-shadow: 0 0 20px rgba(180, 240, 86, 0.6); }
+}
+
+@keyframes mic-bounce {
+    from { transform: scale(1); }
+    to { transform: scale(1.3); }
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
 @keyframes slideInUp {
     from {
         opacity: 0;

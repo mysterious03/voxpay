@@ -1,6 +1,6 @@
 // payment.js - Handles the Payment logic and UI Simulation
 
-window.setupPaymentScreen = function () {
+window.setupPaymentScreen = function (fromScan = false) {
     showScreen('payment-screen');
 
     const sess = window.paymentSession;
@@ -19,7 +19,11 @@ window.setupPaymentScreen = function () {
         balIndicator.textContent = `Available: ₹${parseFloat(bal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
     }
 
-    if (sess.amount) {
+    // Always clear if fromScan or no amount set
+    if (fromScan) {
+        amountInput.value = '';
+        sess.amount = '';
+    } else if (sess.amount) {
         amountInput.value = sess.amount;
     } else {
         amountInput.value = '';
@@ -49,16 +53,53 @@ window.setupPaymentScreen = function () {
     document.getElementById('payment-loader').classList.add('hidden');
 
     if (window.speak) {
-        window.speak(
-            `Paying ${sess.merchantName}. ${sess.amount ? 'Amount is ' + sess.amount + ' rupees. Please tap your 4 digit PIN.' : 'Please enter the amount to pay.'}`,
-            () => {
-                if (sess.amount && parseFloat(sess.amount) > 0) {
-                    if (confirmBtn && !confirmBtn.hasAttribute('disabled')) {
-                        confirmBtn.click();
-                    }
-                }
+        let promptText = `Paying ${sess.merchantName}. How much do you want to pay?`;
+        if (sess.qrAmount) {
+            promptText = `Paying ${sess.merchantName}. QR code suggested ${sess.qrAmount} rupees. How much do you want to pay?`;
+        }
+        
+        window.speak(promptText, () => {
+            // Add visual "Listening" queue
+            const group = document.querySelector('.amount-input-group');
+            if (group) {
+                group.classList.add('voice-listening');
+                const label = document.createElement('div');
+                label.id = 'voice-status-label';
+                label.innerHTML = '<span class="pulse-mic">🎤</span> Listening for amount...';
+                label.style.cssText = 'position:absolute; bottom:-30px; left:0; right:0; text-align:center; color:#b4f056; font-size:12px; font-weight:bold; letter-spacing:1px;';
+                group.style.position = 'relative';
+                group.appendChild(label);
             }
-        );
+
+            if (window.listenForAmount) {
+                window.listenForAmount((amt) => {
+                    const label = document.getElementById('voice-status-label');
+                    if (label) label.remove();
+                    group?.classList.remove('voice-listening');
+
+                    amountInput.value = amt;
+                    updateButtonState();
+                    window.speak(`Got it. ${amt} rupees.`, () => {
+                        // AUTOMATICALLY go to PIN screen
+                        confirmBtn.click();
+                    });
+                }, () => {
+                    const label = document.getElementById('voice-status-label');
+                    if (label) {
+                        label.innerHTML = 'Voice timeout. Please type amount.';
+                        setTimeout(() => label.remove(), 3000);
+                    }
+                    group?.classList.remove('voice-listening');
+                }, (interim) => {
+                    // LIVE TRANSCRIPT FEEDBACK
+                    const label = document.getElementById('voice-status-label');
+                    if (label) {
+                        label.innerHTML = `<span class="pulse-mic">🎤</span> "${interim}"`;
+                        label.style.color = 'rgba(180, 240, 86, 0.7)';
+                    }
+                });
+            }
+        });
     }
 };
 

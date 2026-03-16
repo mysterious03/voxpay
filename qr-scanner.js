@@ -100,7 +100,7 @@ function onScanSuccess(decodedText, statusEl) {
     window.stopScanner();
 
     if (statusEl) statusEl.textContent = '✅ QR Code Detected!';
-    if (window.speak) window.speak("QR code detected. Processing payment details.");
+    if (window.speak) window.speak("QR code detected. Who would you like to pay?");
 
     try {
         if (decodedText.startsWith('upi://pay')) {
@@ -109,20 +109,24 @@ function onScanSuccess(decodedText, statusEl) {
             const params = new URLSearchParams(url.search);
             window.paymentSession.upiId = params.get('pa') || 'unknown@upi';
             window.paymentSession.merchantName = params.get('pn') || 'Unknown Merchant';
-            window.paymentSession.amount = params.get('am') || '';
+            // We store the amount but we'll ask the user to confirm/overrule it
+            window.paymentSession.qrAmount = params.get('am') || '';
+            window.paymentSession.amount = ''; // Force user to tell us
         } else {
             window.paymentSession.upiId = 'scanned@upi';
             window.paymentSession.merchantName = decodedText.substring(0, 20);
+            window.paymentSession.qrAmount = '';
             window.paymentSession.amount = '';
         }
     } catch (e) {
         window.paymentSession.upiId = 'scanned@upi';
         window.paymentSession.merchantName = 'Scanned Merchant';
+        window.paymentSession.qrAmount = '';
         window.paymentSession.amount = '';
     }
 
     if (typeof window.setupPaymentScreen === 'function') {
-        window.setupPaymentScreen();
+        window.setupPaymentScreen(true); // pass true to indicate it came from a scan
     }
 }
 
