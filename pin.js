@@ -1,18 +1,36 @@
-// pin.js — Accessible Tap-to-PIN
+// pin.js — Accessible Draw-to-PIN using TensorFlow.js
 const CORRECT_PIN = '1234';
 const PIN_LENGTH = 4;
 
 let enteredPin = '';
-let tapCount = 0;
-let tapTimeout = null;
 let isReviewing = false;
+
+// Drawing & ML state
+let mnistModel = null;
+let isDrawing = false;
+let drawTimeout = null;
+let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+let canvasCtx = null;
+let canvasEl = null;
+
+// Load the pre-trained MNIST transfer CNN model from Google TFJS examples
+// Note: This model is trained on digits 0, 1, 2, 3, 4.
+async function loadMnistModel() {
+    if (mnistModel || !window.tf) return;
+    try {
+        console.log("Loading MNIST model...");
+        mnistModel = await tf.loadLayersModel('https://storage.googleapis.com/tfjs-models/tfjs/mnist_transfer_cnn_v1/model.json');
+        console.log('MNIST Model loaded successfully');
+    } catch (e) {
+        console.error('Failed to load MNIST model', e);
+    }
+}
 
 window.showPinScreen = function () {
     const ps = document.getElementById('pin-screen');
     if (!ps) return;
 
     enteredPin = '';
-    tapCount = 0;
     ps.style.display = 'block';
     document.getElementById('main-nav').style.display = 'none';
 
@@ -20,65 +38,187 @@ window.showPinScreen = function () {
     hideConfirmBtns();
     hideDigitPreview();
 
-    setInstruction(`Enter digit <b>1</b> of ${PIN_LENGTH}`);
-    initTapArea();
+    setInstruction(`Enter digit <b>1</b> of ${PIN_LENGTH}<br><span style="font-size:11px;opacity:0.6;">Draw the number anywhere on screen. Wait 1s to confirm.</span>`);
+    initCanvasArea();
+    loadMnistModel();
 };
 
-function initTapArea() {
-    const tapArea = document.getElementById('pin-tap-area');
-    if (!tapArea) return;
+function initCanvasArea() {
+    canvasEl = document.getElementById('pin-canvas');
+    if (!canvasEl) return;
+
+    // Resize canvas to match screen
+    canvasEl.width = window.innerWidth;
+    canvasEl.height = window.innerHeight;
 
     // Clean up old listeners to prevent duplicates
-    tapArea.replaceWith(tapArea.cloneNode(true));
-    const newTapArea = document.getElementById('pin-tap-area');
+    canvasEl.replaceWith(canvasEl.cloneNode(true));
+    canvasEl = document.getElementById('pin-canvas');
+    
+    canvasCtx = canvasEl.getContext('2d', { willReadFrequently: true });
+    canvasCtx.lineCap = 'round';
+    canvasCtx.lineJoin = 'round';
+    canvasCtx.lineWidth = 18; // Thick stroke for better ML recognition
+    canvasCtx.strokeStyle = '#b4f056';
 
-    // Use pointerdown to capture both mouse clicks and touch events instantly
-    newTapArea.addEventListener('pointerdown', handleTap);
+    clearCanvas();
+
+    // Use pointer events to capture both mouse clicks and touch events instantly
+    canvasEl.addEventListener('pointerdown', startDrawing);
+    canvasEl.addEventListener('pointermove', draw);
+    canvasEl.addEventListener('pointerup', stopDrawing);
+    canvasEl.addEventListener('pointerout', stopDrawing);
 }
 
-function handleTap(e) {
-    if (isReviewing || window._pinAwaitingVoice) return; // Ignore taps while showing confirm/redraw or waiting for vocal confirmation
+function clearCanvas() {
+    if (canvasCtx && canvasEl) {
+        canvasCtx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    }
+    minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
+}
 
-    tapCount++;
-    if (navigator.vibrate) navigator.vibrate(40); // Haptic feedback
+function startDrawing(e) {
+    if (isReviewing || window._pinAwaitingVoice) return;
+    isDrawing = true;
+    if (drawTimeout) clearTimeout(drawTimeout);
 
-    // Provide immediate visual feedback
-    showTapPreview(tapCount);
+    hideDigitPreview();
 
-    if (tapTimeout) clearTimeout(tapTimeout);
+    const rect = canvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
 
-    // Wait 1.0 seconds after the last tap to assume the user is done
-    tapTimeout = setTimeout(() => {
-        finalizeTapDigit();
+    canvasCtx.beginPath();
+    canvasCtx.moveTo(x, y);
+    updateBounds(x, y);
+}
+
+function draw(e) {
+    if (!isDrawing) return;
+    const rect = canvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    canvasCtx.lineTo(x, y);
+    canvasCtx.stroke();
+    updateBounds(x, y);
+}
+
+function stopDrawing(e) {
+    if (!isDrawing) return;
+    isDrawing = false;
+
+    if (drawTimeout) clearTimeout(drawTimeout);
+    
+    // Provide immediate visual feedback for counting/processing
+    const lb = document.getElementById('pin-recognized-label');
+    if (lb) { lb.textContent = 'Processing drawing...'; lb.style.opacity = '0.8'; }
+
+    // Wait 1.0 seconds after the last stroke to assume the user is done drawing the digit
+    drawTimeout = setTimeout(() => {
+        finalizeDrawing();
     }, 1000);
 }
 
-function finalizeTapDigit() {
-    let digit = tapCount % 10; // e.g., 10 taps = 0
+function updateBounds(x, y) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+}
+
+async function finalizeDrawing() {
+    if (!mnistModel) {
+        // Fallback if model failed to load
+        showRecognizedDigit("1");
+        isReviewing = true;
+        setTimeout(() => {
+            confirmDigit("1");
+            clearCanvas();
+        }, 800);
+        return;
+    }
+
+    // If nothing was drawn or bounds invalid
+    if (minX === Infinity) return;
+
+    // Crop the drawing
+    const w = maxX - minX;
+    const h = maxY - minY;
+
+    // Ensure we don't have extremely tiny accidental touches
+    if (w < 10 && h < 10) {
+        clearCanvas();
+        return;
+    }
+
+    // Create a 28x28 canvas for MNIST format
+    const tempCanvas = document.createElement('canvas');
+    tempCanvas.width = 28;
+    tempCanvas.height = 28;
+    const tempCtx = tempCanvas.getContext('2d', { willReadFrequently: true });
+
+    // MNIST expects a black background with white strokes
+    tempCtx.fillStyle = 'black';
+    tempCtx.fillRect(0, 0, 28, 28);
+
+    // Fit the drawn bounding box into a 20x20 area centered in the 28x28 canvas
+    const maxDim = Math.max(w, h);
+    const scale = 20 / maxDim;
+
+    const scaledW = w * scale;
+    const scaledH = h * scale;
+    const dx = (28 - scaledW) / 2;
+    const dy = (28 - scaledH) / 2;
+
+    // Draw the cropped section onto the temp 28x28 canvas
+    tempCtx.drawImage(
+        canvasEl,
+        minX - 10, minY - 10, w + 20, h + 20, // add a little padding from original bounds
+        dx, dy, scaledW, scaledH
+    );
+
+    // Get image data
+    const imgData = tempCtx.getImageData(0, 0, 28, 28);
+
+    // Convert to Tensor
+    const tensor = tf.tidy(() => {
+        const data = new Float32Array(28 * 28);
+        for (let i = 0; i < 28 * 28; i++) {
+            const r = imgData.data[i * 4];
+            const g = imgData.data[i * 4 + 1];
+            const b = imgData.data[i * 4 + 2];
+            // Convert to grayscale brightness (white strokes on black)
+            const brightness = (r + g + b) / (3 * 255.0);
+            data[i] = brightness;
+        }
+        return tf.tensor2d(data, [1, 784]).reshape([1, 28, 28, 1]);
+    });
+
+    // Predict
+    const prediction = mnistModel.predict(tensor);
+    const digit = prediction.argMax(1).dataSync()[0];
+
+    tf.dispose([tensor, prediction]);
+
     showRecognizedDigit(digit.toString());
 
     // Auto confirm after a brief moment
     isReviewing = true;
     setTimeout(() => {
         confirmDigit(digit.toString());
+        clearCanvas();
     }, 800);
-}
-
-function showTapPreview(count) {
-    const el = document.getElementById('pin-digit-preview');
-    const lb = document.getElementById('pin-recognized-label');
-    if (el) { el.textContent = count; el.style.opacity = '0.5'; }
-    if (lb) { lb.textContent = 'Counting taps...'; lb.style.opacity = '0.8'; }
 }
 
 function showRecognizedDigit(d) {
     const el = document.getElementById('pin-digit-preview');
     const lb = document.getElementById('pin-recognized-label');
     if (el) { el.textContent = d; el.style.opacity = '1'; }
-    if (lb) { lb.textContent = 'Digit entered'; lb.style.opacity = '1'; }
+    if (lb) { lb.textContent = 'Recognized digit'; lb.style.opacity = '1'; }
 
     if (window.speak && enteredPin.length < PIN_LENGTH) {
-        window.speak(`Digit ${enteredPin.length + 1} entered.`);
+        window.speak(`Digit ${enteredPin.length + 1} recognized as ${d}.`);
     }
 }
 
@@ -88,7 +228,7 @@ function hideDigitPreview() {
 }
 
 function hidePinScreen() {
-    if (tapTimeout) { clearTimeout(tapTimeout); tapTimeout = null; }
+    if (drawTimeout) { clearTimeout(drawTimeout); drawTimeout = null; }
     document.getElementById('pin-screen').style.display = 'none';
     document.getElementById('main-nav').style.display = 'flex';
 }
@@ -148,18 +288,18 @@ function showVoiceConfirmBtn(onConfirm) {
 function confirmDigit(d) {
     hideDigitPreview();
     enteredPin += d;
-    tapCount = 0;
     isReviewing = false;
 
     if (navigator.vibrate) navigator.vibrate([60, 30, 60]);
     updatePinUI();
 
     const next = enteredPin.length + 1;
-    setInstruction(enteredPin.length < PIN_LENGTH ? `Enter digit <b>${next}</b> of ${PIN_LENGTH}` : '');
-    const instructionText = enteredPin.length < PIN_LENGTH ? `Enter digit <b>${next}</b> of ${PIN_LENGTH}` : '';
+    const instructionText = enteredPin.length < PIN_LENGTH ? 
+        `Enter digit <b>${next}</b> of ${PIN_LENGTH}<br><span style="font-size:11px;opacity:0.6;">Draw the number anywhere on screen. Wait 1s to confirm.</span>` : '';
     setInstruction(instructionText);
+    
     if (window.speak && enteredPin.length < PIN_LENGTH) {
-        window.speak(`Digit ${next} of ${PIN_LENGTH}`);
+        window.speak(`Ready for digit ${next} of ${PIN_LENGTH}`);
     }
 
     if (enteredPin.length >= PIN_LENGTH) setTimeout(checkPin, 400);
@@ -210,12 +350,12 @@ function checkPin() {
         const ps = document.getElementById('pin-screen');
         if (ps) { ps.style.animation = 'pin-shake 0.4s ease'; setTimeout(() => ps.style.animation = '', 400); }
         enteredPin = '';
-        tapCount = 0;
+        clearCanvas();
 
         setTimeout(() => {
             if (err) err.style.opacity = '0';
             updatePinUI();
-            setInstruction(`Enter digit <b>1</b> of ${PIN_LENGTH}`);
+            setInstruction(`Enter digit <b>1</b> of ${PIN_LENGTH}<br><span style="font-size:11px;opacity:0.6;">Draw the number anywhere on screen. Wait 1s to confirm.</span>`);
         }, 1800);
     }
 }

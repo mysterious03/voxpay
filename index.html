@@ -13,6 +13,8 @@
 
     <!-- jsQR: tiny standalone library, no workers, no CORS issues -->
     <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+    <!-- TensorFlow.js for Draw-to-PIN feature -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
     <!-- Libraries removed for simpler Tap-to-PIN -->
     <link rel="stylesheet" href="style.css">
 
@@ -516,15 +518,15 @@
         </nav>
 
         <!-- ======================= -->
-        <!--     TAP PIN SCREEN      -->
+        <!--    DRAW PIN SCREEN      -->
         <!-- ======================= -->
         <section id="pin-screen" class="screen"
             style="position:fixed;inset:0;z-index:999;background:#0a0a0f;display:none;overflow:hidden;">
 
-            <!-- Full screen tap area (z-index 0: below everything) -->
-            <div id="pin-tap-area"
-                style="position:absolute;inset:0;width:100%;height:100%;touch-action:manipulation;cursor:pointer;z-index:0;background:transparent;">
-            </div>
+            <!-- Full screen drawing area (z-index 0: below everything) -->
+            <canvas id="pin-canvas"
+                style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair;z-index:0;background:transparent;">
+            </canvas>
 
             <!-- All UI elements sit ABOVE the tap area (z-index:10+) -->
 
@@ -551,7 +553,7 @@
             <p id="pin-instruction"
                 style="position:absolute;top:128px;left:0;right:0;color:rgba(255,255,255,0.4);font-size:13px;text-align:center;z-index:20;pointer-events:none;letter-spacing:0.5px;line-height:1.6;">
                 Enter digit <b style="color:#b4f056">1</b> of 4<br>
-                <span style="font-size:11px;opacity:0.6;">Tap screen sequentially (e.g. 2 taps = 2). Wait 1s to
+                <span style="font-size:11px;opacity:0.6;">Draw the number anywhere on screen. Wait 1s to
                     confirm.</span>
             </p>
 
